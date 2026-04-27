@@ -1,0 +1,275 @@
+WITH
+-- =========================
+-- Pay Group lookup (FIX)
+-- =========================
+PayGroup AS (
+  SELECT
+    Payroll_Area_ID,
+    ANY_VALUE(Payroll_Area) AS Payroll_Area
+  FROM `gcp-wow-ent-im-people-prod.adp_people_view.sf_fopaygroup_v`
+  WHERE CURRENT_DATE() BETWEEN DATE(lastModifiedDate) AND DATE(End_Date)
+  GROUP BY Payroll_Area_ID
+),
+
+-- =========================
+-- Historical Pay Components
+-- =========================
+HistPayCompSequ AS (
+  SELECT
+    RECUR.*,
+    RECURLabel.Wage_Type AS PMPayComponent_Label,
+    CASE
+      WHEN RECUR.ECFrequency = '62' THEN 'Fortnightly'
+      WHEN RECUR.ECFrequency = '60' THEN 'Weekly'
+      WHEN RECUR.ECFrequency = '61' THEN 'Monthly'
+      WHEN RECUR.ECFrequency = '63' THEN 'Hourly'
+      WHEN RECUR.ECFrequency = 'TDP' THEN 'Total Deduction Period'
+    END AS Frequency_Label,
+    RANK() OVER (
+      PARTITION BY ECUserID, ECStartDate, PMPayComponent
+      ORDER BY ECCreatedDateTime DESC
+    ) AS MostRecentHistPayCompSequ
+  FROM `gcp-wow-ent-im-people-prod.adp_integrated_people_view.sf_EmpPayCompRecurring_r` RECUR
+  LEFT JOIN (
+    SELECT DISTINCT Wage_Type, Wage_Type_ID
+    FROM `gcp-wow-ent-im-people-prod.adp_people_view.sf_fopaycomponent_v`
+    WHERE CURRENT_DATE() BETWEEN DATE(Start_Date) AND DATE(End_Date)
+  ) RECURLabel
+    ON RECURLabel.Wage_Type_ID = RECUR.PMPayComponent
+  WHERE CAST(ECStartDate AS DATE) <= CURRENT_DATE()
+),
+
+LatestHistPayCompSequ AS (
+  SELECT *
+  FROM HistPayCompSequ
+  WHERE MostRecentHistPayCompSequ = 1
+),
+
+LatestPayCompSequ AS (
+  SELECT *,
+    RANK() OVER (
+      PARTITION BY ECUserID, PMPayComponent
+      ORDER BY ECStartDate DESC
+    ) AS MostRecentPayCompSequ
+  FROM LatestHistPayCompSequ
+),
+
+ActivePayComp AS (
+  SELECT
+    ECUserID,
+    ECStartDate,
+    PMPayComponent,
+    Frequency_Label,
+    PMAmount,
+    ECCurrency
+  FROM LatestPayCompSequ
+  WHERE MostRecentPayCompSequ = 1
+    AND CURRENT_DATE() BETWEEN DATE(ECStartDate) AND DATE(ECEndDate)
+),
+
+ActivePayCompMF AS (
+  SELECT
+    ECUserID,
+    ECStartDate,
+    PMPayComponent,
+    PMAmount,
+    ECCurrency
+  FROM ActivePayComp
+),
+
+-- =========================
+-- Pivot Pay Components
+-- =========================
+ActivePayCompPivot AS (
+  SELECT *
+  FROM ActivePayCompMF
+  PIVOT (
+    SUM(PMAmount) FOR PMPayComponent IN (
+      '1001' AS Base_Salary,
+      '1402' AS MVAllowanceSG,
+      '1408' AS MVAllowanceNSG,
+      '1409' AS MVAllowanceUPSG,
+      '1410' AS MVAllowanceUPNSG,
+      '1413' AS MVAllowanceSGCapped,
+      '4621' AS MVAllowanceTD,
+      '4625' AS MVAllowanceToolNSG,
+      '4630' AS MVAllowanceToolSG,
+      '1403' AS STR_Allowance,
+      '1415' AS Sec_Allowance,
+      '1416' AS STR_Sec_Topup,
+      '1414' AS Shift_Allowance,
+      '3028' AS NZ_Secondment_Allowance,
+      '3027' AS NZ_Relief_Allowance,
+      '3029' AS NZ_Discret_Allowance,
+      '4376' AS Location_Allowance
+    )
+  )
+),
+
+-- =========================
+-- Compensation sequence
+-- =========================
+EmpCompSqu AS (
+  SELECT
+    ECUserID,
+    ECStartDate,
+    ECEndDate,
+    MAX(ECSequenceNumber) AS MAXECSquenceNumber
+  FROM `gcp-wow-ent-im-people-prod.adp_integrated_people_view.sf_EmpCompensation_r`
+  WHERE CURRENT_DATE() BETWEEN CAST(ECStartDate AS DATE) AND CAST(ECEndDate AS DATE)
+  GROUP BY ECUserID, ECStartDate, ECEndDate
+),
+
+-- =========================
+-- Main result
+-- =========================
+Main AS (
+SELECT
+  int_emp.ECEmployeeId AS `Employee ID`,
+  int_emp.PCEmployeeFirstName AS `First Name`,
+  int_emp.PCEmployeeLastName AS `Last Name`,
+  int_emp.PCDateOfBirth AS `Date Of Birth`,
+  int_emp.PRGender AS `Gender`,
+  int_emp.ECPositionID AS `Position ID`,
+  int_emp.ECPositionName AS `Position Title`,
+  int_emp.ECFirstDayAtWork AS `First Day At Work`,
+  int_emp.ECOrgCompanyDesc AS `Company`,
+  int_emp.ECGroupDesc AS `Group`,
+  int_emp.ECBrandDesc AS `Brand`,
+  int_emp.ECOpsOrSupportDesc AS `Ops_Sup`,
+  int_emp.ECRegionDesc AS `Region`,
+  int_emp.ECAreaDesc AS `Area`,
+  int_emp.ECPositionLocationSiteDesc AS `Location`,
+  int_emp.ECPositionCostCentre AS `Cost Centre`,
+  int_emp.ECPositionCostCentreDesc AS `Cost Centre Name`,
+  int_emp.ECEmployeeTypeDesc AS `Employee Group`,
+  int_emp.ECBaseHours AS `Base Hours`,
+  int_emp.ECPositionStandardHours AS `Position FTE Hours`,
+  int_emp.ECPositionPayingDepartment AS `Paying Department`,
+  int_emp.ECPositionPayingDepartmentName AS `Paying Department Name`,
+
+  ActivePayCompPivot.Base_Salary AS `Base Salary - Actual`,
+  ROUND((ActivePayCompPivot.Base_Salary / int_emp.ECBaseHours)
+        * int_emp.ECPositionStandardHours) AS `FTE Base Salary - Calculated`,
+
+  CAST(EmpComp.ECLastFTESalaryIncreaseDate AS DATE)
+    AS `Last FTE Salary Increase Date`,
+
+  int_emp.PMFTESalary AS `FTE Salary incl Allowance - System`,
+
+  CASE
+    WHEN ActivePayComp.Frequency_Label = 'Weekly' THEN
+      ROUND((ActivePayCompPivot.Base_Salary / int_emp.ECBaseHours)
+            * int_emp.ECPositionStandardHours)
+      + IFNULL(ActivePayCompPivot.Sec_Allowance,0)
+      + IFNULL(ActivePayCompPivot.STR_Sec_Topup,0)
+      + (IFNULL(ActivePayCompPivot.STR_Allowance,0) * 52)
+    WHEN ActivePayComp.Frequency_Label = 'Monthly' THEN
+      ROUND((ActivePayCompPivot.Base_Salary / int_emp.ECBaseHours)
+            * int_emp.ECPositionStandardHours)
+      + IFNULL(ActivePayCompPivot.Sec_Allowance,0)
+      + IFNULL(ActivePayCompPivot.STR_Sec_Topup,0)
+      + (IFNULL(ActivePayCompPivot.STR_Allowance,0) * 12)
+  END AS `FTE Salary incl Allowance - Calculated`,
+
+  ActivePayComp.Frequency_Label AS `Pay Frequency`,
+
+  int_emp.ECPayScaleTypeDesc AS `Pay Scale Type`,
+  int_emp.ECPayScaleAreaDesc AS `Pay Scale Area`,
+
+  pg.Payroll_Area AS `Payroll Area Description`,
+  EmpComp.ECPayrollArea AS `Payroll Area Code`,
+
+  int_emp.CPSuperannuationGuarantee AS `Superannuation`,
+  int_emp.ECEventReasonDesc AS `Event Reason`,
+  int_emp.ECMovementTypeDesc AS `Movement Type`,
+  SAFE_CAST(int_emp.ECMovementStartDate AS DATE) AS `Movement Start Date`,
+  SAFE_CAST(int_emp.ECMovementEndDate AS DATE) AS `Movement End Date`,
+  int_emp.ECPositionSTISchemename AS `STI Scheme`,
+  int_emp.CPSTITargetPercentage AS `STI Target %`,
+  int_emp.CPCarEligibility AS `Car Eligibility`,
+
+  CASE
+    WHEN ActivePayCompPivot.MVAllowanceSG IS NOT NULL THEN ActivePayCompPivot.MVAllowanceSG
+    WHEN ActivePayCompPivot.MVAllowanceNSG IS NOT NULL THEN ActivePayCompPivot.MVAllowanceNSG
+    WHEN ActivePayCompPivot.MVAllowanceUPSG IS NOT NULL THEN ActivePayCompPivot.MVAllowanceUPSG
+    WHEN ActivePayCompPivot.MVAllowanceUPNSG IS NOT NULL THEN ActivePayCompPivot.MVAllowanceUPNSG
+    WHEN ActivePayCompPivot.MVAllowanceSGCapped IS NOT NULL THEN ActivePayCompPivot.MVAllowanceSGCapped
+    WHEN ActivePayCompPivot.MVAllowanceTD IS NOT NULL THEN ActivePayCompPivot.MVAllowanceTD
+    WHEN ActivePayCompPivot.MVAllowanceToolNSG IS NOT NULL THEN ActivePayCompPivot.MVAllowanceToolNSG
+    WHEN ActivePayCompPivot.MVAllowanceToolSG IS NOT NULL THEN ActivePayCompPivot.MVAllowanceToolSG
+  END AS `MV Allowance Amount`,
+
+  int_emp.ECPositionLTIScheme AS `LTI Eligibility`,
+  int_pos.CPLtiMaxPercentage AS `LTI Max %`,
+  ActivePayCompPivot.STR_Allowance AS `STR Allowance`,
+  ActivePayCompPivot.Sec_Allowance AS `Secondment Allowance`,
+  ActivePayCompPivot.STR_Sec_Topup AS `STR Sec Top-Up Allowance`,
+  ActivePayCompPivot.NZ_Secondment_Allowance AS `NZ Secondment Allowance`,
+  ActivePayCompPivot.NZ_Relief_Allowance AS `NZ Relief Allowance`,
+  ActivePayCompPivot.NZ_Discret_Allowance AS `NZ Discretionary Allowance`,
+  ActivePayCompPivot.Shift_Allowance AS `Shift Allowance`,
+  ActivePayCompPivot.Location_Allowance AS `Location Allowance`,
+
+  int_emp.ECJobTitle AS `Job Code`,
+  int_emp.ECEmployeeSubGroupDesc AS `Employee Subgroup`,
+  int_emp.ECCareerGroupDesc AS `Career Group`,
+  int_emp.ECCareerStreamDesc AS `Career Stream`,
+  int_pos.ECCareerLevelDesc AS `Career Level`,
+  int_emp.PRBandDesc AS `Band`,
+  int_emp.PRBandMinPay AS `Band Min`,
+  int_emp.PRBandMidPay AS `Band Mid`,
+  int_emp.PRBandMaxPay AS `Band Max`,
+
+  int_emp.ECLineManagerUserID AS `LM ID`,
+  CONCAT(int_emp.PCLineManagerFirstName,' ',int_emp.PCLineManagerLastName) AS `LM Name`,
+
+  ActivePayComp.ECCurrency AS `Currency`,
+
+  int_emp.ECCountryOfCompany AS `Country`,
+
+  int_pers.ECVisaTypeName AS `Visa Type`,
+  SAFE_CAST(int_pers.ECVisaExpiryDate AS DATE) AS `Visa Expiry Date`
+
+FROM `gcp-wow-ent-im-people-prod.adp_integrated_people_view.int_Employment` int_emp
+
+LEFT JOIN ActivePayCompPivot
+  ON LTRIM(ActivePayCompPivot.ECUserID,'0') = LTRIM(int_emp.ECEmployeeID,'0')
+
+LEFT JOIN ActivePayComp
+  ON LTRIM(ActivePayComp.ECUserID,'0') = LTRIM(int_emp.ECEmployeeID,'0')
+ AND ActivePayComp.PMPayComponent = '1001'
+
+LEFT JOIN EmpCompSqu
+  ON LTRIM(int_emp.ECEmployeeID,'0') = LTRIM(EmpCompSqu.ECUserID,'0')
+ AND int_emp.ECStartDate BETWEEN CAST(EmpCompSqu.ECStartDate AS DATE)
+                             AND CAST(EmpCompSqu.ECEndDate AS DATE)
+
+LEFT JOIN `gcp-wow-ent-im-people-prod.adp_integrated_people_view.sf_EmpCompensation_r` EmpComp
+  ON LTRIM(int_emp.ECEmployeeID,'0') = LTRIM(EmpComp.ECUserID,'0')
+ AND int_emp.ECStartDate BETWEEN CAST(EmpComp.ECStartDate AS DATE)
+                             AND CAST(EmpComp.ECEndDate AS DATE)
+ AND EmpComp.ECSequenceNumber = EmpCompSqu.MAXECSquenceNumber
+
+LEFT JOIN PayGroup pg
+  ON pg.Payroll_Area_ID = EmpComp.ECPayrollArea
+
+LEFT JOIN `gcp-wow-ent-im-people-prod.adp_integrated_people_view.int_Person` int_pers
+  ON LTRIM(int_emp.ECEmployeeID,'0') = LTRIM(int_pers.ECEmployeeID,'0')
+
+LEFT JOIN `gcp-wow-ent-im-people-prod.adp_integrated_people_view.int_Position` int_pos
+  ON LTRIM(int_emp.ECPositionID,'0') = LTRIM(int_pos.ECPositionID,'0')
+ AND CURRENT_TIMESTAMP() BETWEEN int_pos.ECPositionStartDate AND int_pos.ECPositionEndDate
+
+WHERE
+  int_emp.ECOrgCompany <> '1000'
+  AND int_emp.ECCostCentre NOT LIKE '%6653%'
+  AND int_emp.ECEmployeeTypeDesc NOT IN ('Contractor','Casual')
+  AND int_emp.ECEmploymentStatusDesc = 'Active'
+  AND int_emp.ECFirstDayAtWork <= CURRENT_DATE()
+  AND CURRENT_DATE() BETWEEN int_emp.ECStartDate AND int_emp.ECEndDate
+)
+
+SELECT DISTINCT *
+FROM Main
+ORDER BY `Employee ID`
