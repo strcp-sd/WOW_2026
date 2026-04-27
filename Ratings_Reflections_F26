@@ -1,0 +1,51 @@
+// Use for connected sheets in ratings and reflections reporting
+
+SELECT
+Username,
+First_Name AS `First Name`,
+Last_Name AS `Last Name`,
+Gender,
+First_Day_at_Work AS `First Day at Work`,
+POS_ID AS `POS ID`,
+Position_Title AS `Position Title`,
+Career_Level AS `Career Level`,
+Company,
+Brand,
+Ops_Support,
+Region,
+Area,
+Cost_Centre AS `Cost Centre`,
+Employee_Group AS `Employee Group`,
+Paying_Department AS `Paying Department`,
+Employee_Subgroup AS `Employee Subgroup`,
+Team_Member_Name AS `Team Member Name`,
+Line_Leader_Name AS `Line Leader Name`,
+HR_Manager_Name AS `HR Manager Name`,
+Brand_Leader AS `Brand Leader`,
+Functional_Leader AS `Functional Leader`,
+Department_Leader AS `Department Leader`,
+Group_Leader AS `Group Leader`,
+Age,
+Tenure,
+Strategy_Rating AS `Strategy Rating`,
+WoW_Rating AS `WoW Rating`,
+Overall_Performance_Rating_Description AS `Overall Performance Rating Description`,
+Leader_Reflection_Entered AS `Leader Reflection Entered`,
+Self_Reflection_Entered AS `Self Reflection Entered`,
+Parental_Leave_Flag AS `Parental Leave Flag`,
+Flag_1 AS `Flag 1`,
+Flag_2 AS `Flag 2`,
+Flag_3 AS `Flag 3`,
+Flag_4 AS `Flag 4`,
+Flag_5 AS `Flag 5`,
+Flag_6 AS `Flag 6`,
+Flag_7 AS `Flag 7`,
+nine_Box_Flag AS `9 Box Flag`,
+Manual_Exclusion AS `Manual Exclusion`,
+MI_Eligible AS `MI Eligible`
+
+
+FROM
+`gcp-wow-people-e2epay-prod.425_Reward_Agent_Sample.Rating_N_Reflect_tbl`
+WHERE
+Employee_Subgroup <> 'EA/Wage'
